@@ -15,6 +15,7 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from ltx_core_mlx.components.diffusion_steps import EulerAncestralDiffusionStep
 from ltx_core_mlx.components.guiders import (
     MultiModalGuiderParams,
     create_multimodal_guider_factory,
@@ -31,7 +32,7 @@ from ltx_core_mlx.utils.positions import compute_audio_positions, compute_audio_
 from ltx_pipelines_mlx.scheduler import STAGE_2_SIGMAS, ltx2_schedule
 from ltx_pipelines_mlx.ti2vid_two_stages import DEFAULT_CFG_SCALE, TI2VidTwoStagesPipeline
 from ltx_pipelines_mlx.utils.helpers import create_noised_state
-from ltx_pipelines_mlx.utils.samplers import denoise_loop, guided_denoise_loop
+from ltx_pipelines_mlx.utils.samplers import _channelwise_normalize, denoise_loop, guided_denoise_loop
 
 
 class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
@@ -81,6 +82,10 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
         audio_factory = create_multimodal_guider_factory(audio_gp, negative_context=neg_audio_embeds)
 
         self._pre_denoise_flush(video_state, audio_state)
+        # Ancestral Euler stepper re-injects noise at every step. Fixes the
+        # static-mouth artifact on clips >= 2 s where plain Euler collapses
+        # audio-driven motion into a single frozen pose. Stage 2 keeps plain
+        # Euler (LoRA-fused refine, see generate_and_save).
         return guided_denoise_loop(
             model=x0_model,
             video_state=video_state,
@@ -90,6 +95,7 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             video_guider_factory=video_factory,
             audio_guider_factory=audio_factory,
             sigmas=sigmas,
+            stepper=EulerAncestralDiffusionStep(eta=0.20),
         )
 
     def generate_and_save(
@@ -168,6 +174,15 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
         audio_T = compute_audio_token_count(num_frames, frame_rate)
         audio_latent = audio_latent[:, :, :audio_T, :]
         audio_tokens, _ = self.audio_patchifier.patchify(audio_latent)  # (1, audio_T, 128)
+        # Channelwise-normalize the encoded audio tokens. Mirrors upstream
+        # _get_new_noise normalization: keeps the audio latent in the same
+        # statistical regime the transformer was trained on, so the frozen
+        # audio modality cross-attends cleanly into the video stream. Without
+        # this, raw VAE-encoded audio statistics drift from the model prior
+        # and audio-driven motion (especially mouth) under-fires on clips
+        # >= 2 s. Applied once here so both Stage 1 and Stage 2 see the
+        # normalized tokens.
+        audio_tokens = _channelwise_normalize(audio_tokens.astype(mx.float32)).astype(audio_tokens.dtype)
         mx.synchronize()
 
         # Free audio encoder via composition block
@@ -210,6 +225,7 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
                     enc_w=enc_w_half,
                     spatial_dims=(F, H_half, W_half),
                     video_encoder=encoder,
+                    frame_rate=frame_rate,
                 )
                 mx.synchronize()
                 return conds
@@ -289,6 +305,7 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
                     enc_w=enc_w_full,
                     spatial_dims=(F, H_full, W_full),
                     video_encoder=encoder,
+                    frame_rate=frame_rate,
                 )
             return v_up_renorm, conds
 
@@ -319,15 +336,18 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             legacy_scalar_blend=True,
         )
 
-        # Stage 2 audio: default mask path matches legacy noise_latent_state.
-        audio_state_2 = create_noised_state(
-            base_shape=audio_tokens.shape,
-            conditionings=[],
-            spatial_dims=(F, H_full, W_full),  # unused
+        # Stage 2 audio: FROZEN (denoise_mask=0), mirroring Stage 1's
+        # audio_state_1. The audio latent is the conditioning signal that
+        # drives lip-sync — it must stay clean so Stage-2 video tokens
+        # cross-attend to the real speech. Building it via create_noised_state
+        # yields an all-ones denoise_mask, which re-diffuses the audio in
+        # Stage 2 and destroys the mouth motion produced by Stage 1.
+        # Matches upstream a2v (audio ModalitySpec frozen=True, noise_scale=0.0).
+        audio_state_2 = LatentState(
+            latent=audio_tokens,
+            clean_latent=audio_tokens,
+            denoise_mask=mx.zeros((1, audio_tokens.shape[1], 1), dtype=mx.bfloat16),
             positions=audio_positions,
-            seed=seed + 2,
-            sigma=start_sigma,
-            initial_latent=audio_tokens,
         )
 
         self._pre_denoise_flush(video_state_2, audio_state_2)

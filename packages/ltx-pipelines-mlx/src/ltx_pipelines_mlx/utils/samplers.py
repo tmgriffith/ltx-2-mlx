@@ -11,6 +11,7 @@ import mlx.core as mx
 from mlx_arsenal.diffusion import euler_step
 from tqdm import tqdm
 
+from ltx_core_mlx.components.diffusion_steps import DiffusionStepProtocol
 from ltx_core_mlx.components.guiders import MultiModalGuiderFactory
 from ltx_core_mlx.conditioning.types.latent_cond import LatentState, apply_denoise_mask
 from ltx_core_mlx.guidance.perturbations import (
@@ -597,6 +598,7 @@ def guided_denoise_loop(
     show_progress: bool = True,
     tap: callable | None = None,
     teacache=None,  # mlx_arsenal.diffusion.TeaCacheController-compatible
+    stepper: DiffusionStepProtocol | None = None,
 ) -> DenoiseOutput:
     """Run the Euler denoising loop with multi-modal guidance (CFG/STG).
 
@@ -640,12 +642,23 @@ def guided_denoise_loop(
             previous step's cached residuals replace the block stack via
             ``block_stack_override``. The transformer head still runs
             on every pass.
+        stepper: Optional :class:`DiffusionStepProtocol` to advance
+            ``(sample, denoised, sigmas, step_idx)`` in place of the
+            default plain Euler step. When ``None`` (default) the loop
+            uses :func:`mlx_arsenal.diffusion.euler_step`, preserving
+            existing behavior bit-for-bit. Pass e.g.
+            :class:`EulerAncestralDiffusionStep` to inject ancestral
+            noise at every step (used by a2v Stage 1).
 
     Returns:
         DenoiseOutput with final video and audio latents.
     """
     if sigmas is None:
         sigmas = DISTILLED_SIGMAS
+
+    # Materialize the sigma schedule as an mx.array once when a custom stepper
+    # is provided — DiffusionStepProtocol expects (sigmas, step_index).
+    sigmas_array = mx.array(sigmas) if stepper is not None else None
 
     if audio_guider_factory is None:
         # Copy params schedule but drop negative_context — video embeds have a
@@ -694,8 +707,12 @@ def guided_denoise_loop(
             and last_video_x0 is not None
             and last_audio_x0 is not None
         ):
-            video_x = euler_step(video_x, last_video_x0, sigma, sigma_next)
-            audio_x = euler_step(audio_x, last_audio_x0, sigma, sigma_next)
+            if stepper is None:
+                video_x = euler_step(video_x, last_video_x0, sigma, sigma_next)
+                audio_x = euler_step(audio_x, last_audio_x0, sigma, sigma_next)
+            else:
+                video_x = stepper.step(video_x, last_video_x0, sigmas_array, step_idx)
+                audio_x = stepper.step(audio_x, last_audio_x0, sigmas_array, step_idx)
             mx.async_eval(video_x, audio_x)
             continue
 
@@ -871,9 +888,13 @@ def guided_denoise_loop(
         last_video_x0 = video_x0
         last_audio_x0 = audio_x0
 
-        # Euler step
-        video_x = euler_step(video_x, video_x0, sigma, sigma_next)
-        audio_x = euler_step(audio_x, audio_x0, sigma, sigma_next)
+        # Advance one step: default plain Euler, or a custom DiffusionStepProtocol.
+        if stepper is None:
+            video_x = euler_step(video_x, video_x0, sigma, sigma_next)
+            audio_x = euler_step(audio_x, audio_x0, sigma, sigma_next)
+        else:
+            video_x = stepper.step(video_x, video_x0, sigmas_array, step_idx)
+            audio_x = stepper.step(audio_x, audio_x0, sigmas_array, step_idx)
 
         # Force computation for memory efficiency
         mx.async_eval(video_x, audio_x)

@@ -202,8 +202,70 @@ class EulerCfgPpDiffusionStep:
         return x_next.astype(sample.dtype)
 
 
+class EulerAncestralDiffusionStep:
+    """Euler ancestral sampler with noise injection. Mirrors ComfyUI's
+    ``euler_ancestral_cfg_pp`` step.
+
+    At each step:
+        1. Compute velocity from the denoised prediction.
+        2. Take a deterministic Euler step to ``sigma_down``.
+        3. Inject Gaussian noise scaled by ``sigma_up``.
+
+    The stochastic component re-injects entropy on every step, which improves
+    diversity and audio-driven motion fidelity over plain :class:`EulerDiffusionStep`.
+    Used by the a2v Stage 1 loop to fix the static-mouth artifact on clips ≥ 2 s.
+    """
+
+    def __init__(self, eta: float = 1.0) -> None:
+        self.eta = eta
+
+    def step(
+        self,
+        sample: mx.array,
+        denoised_sample: mx.array,
+        sigmas: mx.array,
+        step_index: int,
+        **_kwargs,
+    ) -> mx.array:
+        """Advance one ancestral Euler step.
+
+        Args:
+            sample: Current noisy latent x_t.
+            denoised_sample: Denoised prediction x0.
+            sigmas: Full sigma schedule.
+            step_index: Current step index.
+        """
+        sigma = sigmas[step_index]
+        sigma_next = sigmas[step_index + 1]
+
+        # Terminal step (sigma_next == 0): no ancestral noise, plain Euler-to-zero.
+        if bool((sigma_next == 0).item()):
+            sigma_down = sigma_next
+            sigma_up = mx.zeros_like(sigma_next)
+        else:
+            sigma_down, sigma_up = _get_ancestral_step(sigma, sigma_next, eta=self.eta)
+
+        velocity = to_velocity(sample, sigma, denoised_sample)
+
+        out_dtype = sample.dtype
+        sample_f32 = sample.astype(mx.float32)
+        velocity_f32 = velocity.astype(mx.float32)
+
+        # Deterministic step to sigma_down.
+        dt = sigma_down.astype(mx.float32) - sigma.astype(mx.float32)
+        result = sample_f32 + velocity_f32 * dt
+
+        # Stochastic noise injection.
+        if bool((sigma_up > 0).item()):
+            noise = mx.random.normal(shape=result.shape, dtype=mx.float32)
+            result = result + noise * sigma_up.astype(mx.float32)
+
+        return result.astype(out_dtype)
+
+
 __all__ = [
     "DiffusionStepProtocol",
+    "EulerAncestralDiffusionStep",
     "EulerCfgPpDiffusionStep",
     "EulerDiffusionStep",
     "Res2sDiffusionStep",
